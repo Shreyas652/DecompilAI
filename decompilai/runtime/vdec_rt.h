@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -87,7 +88,7 @@ static const char vd_dict_alpha_lower[1] = "";
 static const char vd_dict_lits[1] = "";
 #endif
 
-static void vd_seed_input(uint64_t seed, long i) {
+static void vd_seed_input_raw(uint64_t seed, long i) {
   if (vd_byte_mode) {
     vd_L = vd_take1() % 33;
     vd_alpha = vd_alphabets[0];
@@ -106,7 +107,7 @@ static void vd_seed_input(uint64_t seed, long i) {
     vd_alpha = vd_alphabets[vd_below(sizeof vd_alphabets / sizeof *vd_alphabets)];
 }
 
-static long long vd_gen_int(int bits, int is_signed) {
+static long long vd_gen_int_raw(int bits, int is_signed) {
   if (vd_byte_mode) {
     if (bits <= 8) {
       int8_t s;
@@ -156,7 +157,7 @@ static long long vd_gen_int(int bits, int is_signed) {
   return v;
 }
 
-static double vd_gen_float(void) {
+static double vd_gen_float_raw(void) {
   if (vd_byte_mode) {
     /* Small exact values from 2 bytes, so comparisons stay meaningful. */
     int16_t s;
@@ -178,7 +179,7 @@ static double vd_gen_float(void) {
   return (double)(int64_t)vd_rng() / 1e9;
 }
 
-static char vd_gen_char(void) {
+static char vd_gen_char_raw(void) {
   if (vd_byte_mode) {
     char c = (char)vd_take1();
     return c ? c : ' ';
@@ -192,7 +193,27 @@ static char vd_gen_char(void) {
 static const void *vd_objs[VD_MAXOBJ];
 static int vd_nobj;
 
+/* VDEC_FENCE=1 (binary mode's probe of the original): each harness object
+ * ends at an inaccessible page, so uninstrumented code that reads or writes
+ * past it crashes, as ASan would stop the source-built original. Only the
+ * status of such a run is used (the snapshot does not see these objects). */
+static int vd_fence = -1;
+
 static void *vd_alloc(size_t n) {
+  if (vd_fence < 0) {
+    const char *f = getenv("VDEC_FENCE");
+    vd_fence = f && *f == '1';
+  }
+  if (vd_fence) {
+    size_t sz = n ? n : 1, pg = 4096, span = (sz + pg - 1) / pg * pg + pg;
+    char *m = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || mprotect(m + span - pg, pg, PROT_NONE))
+      abort();
+    char *q = m + span - pg - sz;
+    if (vd_nobj < VD_MAXOBJ)
+      vd_objs[vd_nobj++] = q;
+    return q;
+  }
   void *p = malloc(n ? n : 1);
   if (!p)
     abort();
@@ -202,9 +223,103 @@ static void *vd_alloc(size_t n) {
   return p;
 }
 
+#ifdef VD_NUMERIC_STRINGS
+/* Well-formed numbers, for originals that parse strings with atof, strtod,
+ * atoi, strtol, sscanf and the like: random characters almost never form
+ * "2.5" or "-1e3", so rounding and truncating parsers would look the same.
+ * Integers, signs, decimals, halves (rounding boundaries), exponents, hex,
+ * overflowing values and specials, with optional leading white space and
+ * trailing junk. */
+static size_t vd_put_digits(char *t, size_t len, int lo, int hi) {
+  int k = lo + (int)vd_below((uint64_t)(hi - lo + 1));
+  for (int j = 0; j < k && len < 60; j++)
+    t[len++] = (char)('0' + vd_below(10));
+  return len;
+}
+
+static size_t vd_put_number(char *t, size_t len) {
+  if (vd_below(5) == 0) {
+    static const char *const ws[] = {" ", "  ", "\t", " \t", "\n "};
+    const char *w = ws[vd_below(5)];
+    while (*w && len < 60)
+      t[len++] = *w++;
+  }
+  uint64_t sg = vd_below(10);
+  if (sg < 3)
+    t[len++] = '-';
+  else if (sg == 3)
+    t[len++] = '+';
+  uint64_t form = vd_below(100);
+  if (form < 25) { /* integer, sometimes with leading zeros */
+    if (vd_below(8) == 0)
+      t[len++] = '0';
+    len = vd_put_digits(t, len, 1, 5);
+  } else if (form < 55) { /* decimal: "12.75", ".5", "3." */
+    uint64_t sh = vd_below(6);
+    if (sh)
+      len = vd_put_digits(t, len, 1, 4);
+    t[len++] = '.';
+    if (sh != 1)
+      len = vd_put_digits(t, len, 1, 4);
+  } else if (form < 70) { /* halves and near-halves: rounding boundaries */
+    len = vd_put_digits(t, len, 1, 3);
+    static const char *const fr[] = {".5", ".49", ".51", ".4999999", ".5000001", ".0", ".25", ".75"};
+    const char *f = fr[vd_below(8)];
+    while (*f && len < 60)
+      t[len++] = *f++;
+  } else if (form < 82) { /* exponent */
+    len = vd_put_digits(t, len, 1, 2);
+    if (vd_below(2)) {
+      t[len++] = '.';
+      len = vd_put_digits(t, len, 1, 3);
+    }
+    t[len++] = vd_below(2) ? 'e' : 'E';
+    if (vd_below(2))
+      t[len++] = vd_below(2) ? '-' : '+';
+    len = vd_put_digits(t, len, 1, 2);
+  } else if (form < 88) { /* hex */
+    t[len++] = '0';
+    t[len++] = vd_below(2) ? 'x' : 'X';
+    int k = 1 + (int)vd_below(6);
+    for (int j = 0; j < k && len < 60; j++)
+      t[len++] = "0123456789abcdefABCDEF"[vd_below(22)];
+  } else if (form < 94) { /* overflows int, long or double's integer range */
+    len = vd_put_digits(t, len, 10, 21);
+  } else { /* specials */
+    static const char *const sp[] = {"0", "inf", "nan", "INF", "infinity", "0.0", "1e400", "1e-400"};
+    const char *s = sp[vd_below(8)];
+    while (*s && len < 60)
+      t[len++] = *s++;
+  }
+  return len;
+}
+
+static char *vd_gen_numeric(int is_const) {
+  char tmp[64];
+  size_t len = vd_put_number(tmp, 0);
+  uint64_t tail = vd_below(100);
+  if (tail < 12 && len < 40) { /* a second number, for sscanf("%d %d") */
+    tmp[len++] = " ,;:/x"[vd_below(6)];
+    len = vd_put_number(tmp, len);
+  } else if (tail < 35 && len < 56) { /* trailing junk */
+    static const char *const junk[] = {" ", "abc", "x", ".", "e", "%", "-", ".5.5", "1a", "\n"};
+    const char *j = junk[vd_below(10)];
+    while (*j && len < 62)
+      tmp[len++] = *j++;
+  }
+  char *s = vd_alloc(is_const ? len + 1 : len + 257);
+  memcpy(s, tmp, len);
+  return s;
+}
+#endif
+
 /* A string of up to vd_L (or 2 * vd_L) characters. Mutable strings get extra
  * zeroed room so that functions writing into them do not overflow at once. */
-static char *vd_gen_string(int is_const) {
+static char *vd_gen_string_raw(int is_const) {
+#ifdef VD_NUMERIC_STRINGS
+  if (!vd_byte_mode && vd_below(100) < 30)
+    return vd_gen_numeric(is_const);
+#endif
   if (vd_byte_mode) {
     /* Length byte, then raw bytes up to the first NUL. */
     size_t len = vd_take1() % 64;
@@ -223,7 +338,7 @@ static char *vd_gen_string(int is_const) {
     char *s = vd_alloc(is_const ? len + 1 : len + 257);
     memcpy(s, d, len);
     if (len && vd_below(3) == 0)
-      s[vd_below(len)] = vd_gen_char();
+      s[vd_below(len)] = vd_gen_char_raw();
     return s;
   }
   if ((vd_alpha == vd_dict_alpha_digits || vd_alpha == vd_dict_alpha_lower) &&
@@ -251,8 +366,122 @@ static char *vd_gen_string(int is_const) {
   size_t cap = is_const ? (size_t)len + 1 : (size_t)len + 257;
   char *s = vd_alloc(cap);
   for (int k = 0; k < len; k++)
-    s[k] = vd_gen_char();
+    s[k] = vd_gen_char_raw();
   return s;
+}
+
+/* ---------- value tapes: exact record and replay of one input ----------
+ * A tape lists the values one input was built from, one per line, in the
+ * order the harness asked for them:
+ *   L <shared length>   i <integer>   f <double, %a>   c <char code>
+ *   b <0|1>             s <hex bytes of a string>
+ * With VDEC_TAPE_OUT set, the child writes the tape of the input it runs
+ * (random or corpus). In tape mode (harness --tapes DIR) each file is one
+ * input and the generators return the recorded values. A tape depends only on
+ * the signature, not on the generators' probabilities, the dictionary or the
+ * numeric-string option, so the input bank survives changes to those. A tape
+ * that does not fit the harness aborts the child, which makes the input
+ * invalid for the original (never a divergence). */
+static FILE *vd_tape_out;
+static int vd_tape_mode;
+static const char *vd_tape_p, *vd_tape_end;
+
+static const char *vd_tape_get(char tag) {
+  while (vd_tape_p < vd_tape_end && (*vd_tape_p == '\n' || *vd_tape_p == '\r'))
+    vd_tape_p++;
+  if (vd_tape_end - vd_tape_p < 2 || vd_tape_p[0] != tag || vd_tape_p[1] != ' ')
+    abort();
+  const char *v = vd_tape_p + 2;
+  const char *nl = memchr(v, '\n', (size_t)(vd_tape_end - v));
+  vd_tape_p = nl ? nl + 1 : vd_tape_end;
+  return v;
+}
+
+static void vd_seed_input(uint64_t seed, long i) {
+  if (vd_tape_mode) {
+    vd_L = atoi(vd_tape_get('L'));
+    if (vd_L < 0 || vd_L > 4096)
+      abort();
+    vd_alpha = vd_alphabets[0];
+    return;
+  }
+  vd_seed_input_raw(seed, i);
+  if (vd_tape_out)
+    fprintf(vd_tape_out, "L %d\n", vd_L);
+}
+
+static long long vd_gen_int(int bits, int is_signed) {
+  if (vd_tape_mode)
+    return strtoll(vd_tape_get('i'), NULL, 10);
+  long long v = vd_gen_int_raw(bits, is_signed);
+  if (vd_tape_out)
+    fprintf(vd_tape_out, "i %lld\n", v);
+  return v;
+}
+
+static double vd_gen_float(void) {
+  if (vd_tape_mode)
+    return strtod(vd_tape_get('f'), NULL);
+  double v = vd_gen_float_raw();
+  if (vd_tape_out)
+    fprintf(vd_tape_out, "f %a\n", v);
+  return v;
+}
+
+static char vd_gen_char(void) {
+  if (vd_tape_mode)
+    return (char)atoi(vd_tape_get('c'));
+  char v = vd_gen_char_raw();
+  if (vd_tape_out)
+    fprintf(vd_tape_out, "c %d\n", (int)v);
+  return v;
+}
+
+static _Bool vd_gen_bool(void) {
+  if (vd_tape_mode)
+    return atoi(vd_tape_get('b')) != 0;
+  _Bool v = (_Bool)vd_below(2);
+  if (vd_tape_out)
+    fprintf(vd_tape_out, "b %d\n", (int)v);
+  return v;
+}
+
+static int vd_hexval(char c) {
+  return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                        : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+static char *vd_gen_string(int is_const) {
+  if (vd_tape_mode) {
+    const char *v = vd_tape_get('s');
+    size_t len = 0;
+    while (v + 2 * len + 1 < vd_tape_end && vd_hexval(v[2 * len]) >= 0 &&
+           vd_hexval(v[2 * len + 1]) >= 0)
+      len++;
+    char *s = vd_alloc(is_const ? len + 1 : len + 257);
+    for (size_t k = 0; k < len; k++)
+      s[k] = (char)(vd_hexval(v[2 * k]) << 4 | vd_hexval(v[2 * k + 1]));
+    if (strlen(s) != len) /* a NUL inside: not a string this harness makes */
+      abort();
+    return s;
+  }
+  char *s = vd_gen_string_raw(is_const);
+  if (vd_tape_out) {
+    fputs("s ", vd_tape_out);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+      fprintf(vd_tape_out, "%02x", *p);
+    fputc('\n', vd_tape_out);
+  }
+  return s;
+}
+
+/* Called by the generated code once all arguments are built, before the
+ * call: the tape must be complete even if the function then crashes. */
+static void vd_inputs_ready(void) {
+  if (vd_tape_out) {
+    fclose(vd_tape_out);
+    vd_tape_out = NULL;
+  }
 }
 
 /* ---------- record output ---------- */
@@ -410,6 +639,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
 #include <dirent.h>
 
+#ifdef VD_LOADER
+#include "vdec_loader.h"
+#endif
+#if defined(VD_LOADER) || defined(VD_DISPATCH)
+static void vd_set_target(void *p); /* generated per function */
+#endif
+#if defined(VD_DISPATCH) && !defined(VD_LOADER)
+static void *vd_orig_func(void); /* generated: the linked original */
+#endif
+
 static char **vd_files;
 static long vd_nfiles;
 
@@ -451,15 +690,35 @@ static uint8_t *vd_read_file(const char *path, size_t *n) {
 
 /* usage: harness N SEED [dump_index]
  *        harness --corpus DIR [dump_index]
+ *        harness --tapes DIR [dump_index]
  * Prints one line per input: index, status, record, captured stdout (hex),
  * wall time in microseconds. Stops early once VDEC_BUDGET_MS (default
  * 60000) has passed. VDEC_TIMEOUT_S sets the per-input limit (default 2).
  * In corpus mode each file (sorted by name) is one input, decoded from its
- * bytes. */
+ * bytes. In tape mode each file is one recorded input (the input bank).
+ * With VDEC_TAPE_OUT=PATH and a dump_index, the tape of that input is
+ * written to PATH. */
 int main(int argc, char **argv) {
-  int corpus = argc > 2 && strcmp(argv[1], "--corpus") == 0;
+  int tapes = argc > 2 && strcmp(argv[1], "--tapes") == 0;
+  int corpus = tapes || (argc > 2 && strcmp(argv[1], "--corpus") == 0);
   if (corpus)
     vd_list_corpus(argv[2]);
+  const char *tape_out = getenv("VDEC_TAPE_OUT");
+  /* VDEC_MARK_STDERR=1: a line "@@vdec <index>" on stderr before each input,
+   * so sanitizer reports can be matched to inputs. */
+  const char *ms = getenv("VDEC_MARK_STDERR");
+  int mark_stderr = ms && *ms == '1';
+#ifdef VD_LOADER
+  void *target = vd_load_binary(getenv("VDEC_BINARY"), getenv("VDEC_BINARY_FUNC"));
+  if (!target) {
+    fprintf(stderr, "vdec loader: cannot load %s from %s\n", getenv("VDEC_BINARY_FUNC"),
+            getenv("VDEC_BINARY"));
+    return 3;
+  }
+  vd_set_target(target);
+#elif defined(VD_DISPATCH)
+  vd_set_target(vd_orig_func());
+#endif
   long n = corpus ? vd_nfiles : argc > 1 ? atol(argv[1]) : 1000;
   uint64_t seed = !corpus && argc > 2 ? strtoull(argv[2], 0, 10) : 1;
   long only = argc > 3 ? atol(argv[3]) : -1;
@@ -479,7 +738,25 @@ int main(int argc, char **argv) {
   long long t0 = vd_now_us();
   signal(SIGPIPE, SIG_IGN);
   static char rbuf[VD_RECMAX + 64], obuf[1 << 16];
-  for (long i = (only >= 0 ? only : 0); i < (only >= 0 ? only + 1 : n); i++) {
+  /* VDEC_INDICES=i,j,...: run only these inputs (binary mode's probes). */
+  const char *ix = getenv("VDEC_INDICES");
+  long *idx = NULL, nidx = 0;
+  if (ix && only < 0) {
+    idx = malloc(sizeof *idx * (strlen(ix) / 2 + 2));
+    for (const char *p = ix; *p;) {
+      char *e;
+      long v = strtol(p, &e, 10);
+      if (e == p)
+        break;
+      if (v >= 0 && v < n)
+        idx[nidx++] = v;
+      p = *e ? e + 1 : e;
+    }
+  }
+  long i_first = only >= 0 ? only : 0, i_end = only >= 0 ? only + 1 : n;
+  long iters = idx ? nidx : i_end - i_first;
+  for (long q = 0; q < iters; q++) {
+    long i = idx ? idx[q] : i_first + q;
     if (only < 0 && vd_now_us() - t0 > budget_us)
       break;
     long long ti = vd_now_us();
@@ -491,6 +768,10 @@ int main(int argc, char **argv) {
     if (pipe(rp) || pipe(op))
       return 2;
     fflush(stdout);
+    if (mark_stderr) {
+      fprintf(stderr, "\n@@vdec %ld\n", i);
+      fflush(stderr);
+    }
     pid_t pid = fork();
     if (pid == 0) {
       close(rp[0]);
@@ -499,12 +780,18 @@ int main(int argc, char **argv) {
       close(op[1]);
       vd_rec_fd = rp[1];
       alarm(per_input);
-      if (corpus) {
+      if (tapes) {
+        vd_tape_mode = 1;
+        vd_tape_p = (const char *)fbytes;
+        vd_tape_end = vd_tape_p + fsize;
+      } else if (corpus) {
         vd_byte_mode = 1;
         vd_bytes = fbytes;
         vd_nbytes = fsize;
         vd_bpos = 0;
       }
+      if (tape_out && only >= 0 && !tapes)
+        vd_tape_out = fopen(tape_out, "w");
       vd_seed_input(seed, i);
       vd_run_one(only >= 0);
       vd_finish();

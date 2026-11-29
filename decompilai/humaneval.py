@@ -3,8 +3,12 @@
     python3 -m decompilai.humaneval self    -> each original against itself
     python3 -m decompilai.humaneval mutants -> simple injected bugs, checker vs shipped tests
     python3 -m decompilai.humaneval ghidra  -> Ghidra pseudo-C against the original
+    python3 -m decompilai.humaneval model results/gen/<name>.jsonl -> model outputs
 
-Writes JSON lines to results/<mode>.jsonl.
+Writes JSON lines to results/<mode>.jsonl. VDEC_DATA=<file> scores another set
+in the same format (e.g. data/freshcode/freshcode-gcc-ghidra.json); its result
+files get the set's name as a prefix. A set without shipped tests (no c_test)
+records tests_pass as null.
 """
 
 import json
@@ -17,7 +21,10 @@ from multiprocessing import Pool
 
 from .check import BASE_FLAGS, CAND_FLAGS, check
 
-DATA = "data/humaneval-decompile/decompile-eval-executable-gcc-ghidra.json"
+DEFAULT_DATA = "data/humaneval-decompile/decompile-eval-executable-gcc-ghidra.json"
+DATA = os.environ.get("VDEC_DATA", DEFAULT_DATA)
+# Result files of another set are prefixed with its name, so they cannot overwrite these.
+PREFIX = "" if DATA == DEFAULT_DATA else os.path.basename(DATA).split(".")[0].split("-")[0] + "-"
 PRELUDE = os.path.join(os.path.dirname(__file__), "runtime", "ghidra_prelude.h")
 
 # Each mutation changes one place in the function body.
@@ -34,7 +41,9 @@ def load(opt="O0"):
 
 
 def run_tests(func_src: str, test_src: str) -> bool:
-    """Shipped tests: compile function + test main, pass if it exits 0."""
+    """Shipped tests: compile function + test main, pass if it exits 0 (None: no tests)."""
+    if test_src is None:
+        return None
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "t.c")
         with open(src, "w") as f:
@@ -87,7 +96,7 @@ def job_mutants(r):
     for name, src in mutants(r["c_func"]):
         res = safe_check(r["c_func"], src, n=1000)
         out.append({"task_id": r["task_id"], "mutant": name,
-                    "tests_pass": run_tests(src, r["c_test"]),
+                    "tests_pass": run_tests(src, r.get("c_test")),
                     "verdict": res["verdict"], "valid_inputs": res.get("valid_inputs"),
                     "first": res.get("first")})
     return out
@@ -96,10 +105,12 @@ def job_mutants(r):
 def job_ghidra(r):
     res = safe_check(r["c_func"], r["input_asm_prompt"], n=1000, prelude=PRELUDE)
     return {"task_id": r["task_id"], "opt": r["type"],
-            "tests_pass": run_tests_with_prelude(r["input_asm_prompt"], r["c_test"]), **res}
+            "tests_pass": run_tests_with_prelude(r["input_asm_prompt"], r.get("c_test")), **res}
 
 
 def run_tests_with_prelude(func_src, test_src):
+    if test_src is None:
+        return None
     with open(PRELUDE) as f:
         return run_tests(f.read() + "\n" + func_src, test_src)
 
@@ -135,7 +146,7 @@ def job_model(item):
     return {"task_id": r["task_id"], "opt": r["type"], "model": gen["model"], "variant": variant,
             "sample": gen.get("sample"),
             "finish_reason": gen.get("finish_reason"),
-            "tests_pass": run_tests_with_prelude(cand, r["c_test"]), **res}
+            "tests_pass": run_tests_with_prelude(cand, r.get("c_test")), **res}
 
 
 def main():
@@ -148,14 +159,14 @@ def main():
         by_key = {(r["task_id"], r["type"]): r for r in all_rows}
         with open(gen_path) as f:
             rows = [(by_key[(g["task_id"], g["opt"])], g) for g in map(json.loads, f)]
-        path = "results/model-" + os.path.basename(gen_path)
+        path = f"results/{PREFIX}model-" + os.path.basename(gen_path)
         fn = job_model
     else:
         rows = all_rows if mode == "ghidra" else load("O0")
         limit = int(sys.argv[2]) if len(sys.argv) > 2 else None
         rows = rows[:limit] if limit else rows
         fn = {"self": job_self, "mutants": job_mutants, "ghidra": job_ghidra}[mode]
-        path = f"results/{mode}{'-corpus' if CORPUS_S else ''}.jsonl"
+        path = f"results/{PREFIX}{mode}{'-corpus' if CORPUS_S else ''}.jsonl"
     with Pool(int(os.environ.get("VDEC_JOBS", "10"))) as pool, open(path, "w") as out:
         for res in pool.imap_unordered(fn, rows):
             for item in (res if isinstance(res, list) else [res]):

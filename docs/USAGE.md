@@ -114,3 +114,17 @@ python3 -m decompilai.humaneval model GEN.jsonl   # a model's outputs: {"task_id
 - `VDEC_JOBS` sets the parallelism.
 - `VDEC_CORPUS_S=20` adds the fuzzer corpus.
 - Results go to `results/`.
+
+## Experimental options
+
+These `check()` options are off by default. With them off, verdicts are unchanged.
+
+- **`numeric_strings=True`:** when the original calls a number parser (`atof`,
+  `strtol` and so on), some string inputs become numeric strings such as "2.5".
+- **`bank=`, `bank_record=True`:** a per-function bank of inputs that once exposed
+  a divergence. The bank is replayed before all other inputs.
+- **`orig_binary=`, `signature=`:** check against a compiled original, either an
+  ELF object or an executable, instead of its source.
+  - This is not yet reliable enough to depend on. It agrees with source mode on
+    99.2% of self-checks, but only on 97.9% of model outputs.
+  - It supports only x86-64 ELF.

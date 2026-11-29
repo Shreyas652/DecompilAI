@@ -7,6 +7,7 @@ pointees raises Unsupported.
 """
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from typing import Optional
@@ -150,3 +151,54 @@ def read_signature(path: str, func: str) -> Signature:
         ret = parse_type(ret_plain) if ret_plain != "void" else CType("void")
         return Signature(func, ret_qual, ret, shown, [parse_type(q) for q in quals])
     raise Unsupported(f"no definition of {func}")
+
+
+def read_signature_decl(text: str, func: str, prelude: str = None) -> Signature:
+    """A signature given as a C declaration, e.g. "int func0(const char *s)".
+
+    In binary mode the signature does not come from the original's source
+    (in real use it is e.g. Ghidra's guess). Typedefs are resolved, so the
+    harness can spell the types without the header that defined them;
+    `prelude` is a header to parse the declaration with (e.g. Ghidra's types).
+    """
+    import os
+    import tempfile
+
+    head = f'#include "{prelude}"\n' if prelude else ""
+    head += "#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
+    with tempfile.TemporaryDirectory(prefix="vdec-sig-") as d:
+        path = os.path.join(d, "sig.c")
+        with open(path, "w") as f:
+            f.write(head + text.strip().rstrip(";") + ";\n")
+        proc = subprocess.run(
+            ["clang", "-std=gnu11", "-w", "-fsyntax-only", "-Xclang", "-ast-dump=json", path],
+            capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Unsupported("signature does not parse: " + proc.stderr.strip()[:300])
+    tree = json.loads(proc.stdout)
+    typedefs = {d["name"]: d["type"].get("desugaredQualType") or d["type"]["qualType"]
+                for d in tree.get("inner", []) if d.get("kind") == "TypedefDecl"}
+
+    def resolve(t):
+        for _ in range(8):  # typedefs of typedefs
+            new = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: typedefs.get(m.group(0), m.group(0)), t)
+            if new == t:
+                break
+            t = new
+        return t
+
+    for decl in reversed(tree.get("inner", [])):
+        # A function given by address (stripped binary): the declaration's name
+        # does not matter, and the harness of the candidate uses that name.
+        if decl.get("kind") != "FunctionDecl" or (decl.get("name") != func
+                                                  and not func.startswith("0x")):
+            continue
+        if decl.get("variadic"):
+            raise Unsupported("variadic function")
+        fn = decl["type"].get("desugaredQualType") or decl["type"]["qualType"]
+        ret_text = resolve(fn[: fn.index("(")].strip())
+        params = [n for n in decl.get("inner", []) if n.get("kind") == "ParmVarDecl"]
+        quals = [resolve(_qual(p)) for p in params]
+        ret = parse_type(ret_text) if ret_text != "void" else CType("void")
+        return Signature(decl["name"], ret_text, ret, quals, [parse_type(q) for q in quals])
+    raise Unsupported(f"no declaration of {func} in the signature")

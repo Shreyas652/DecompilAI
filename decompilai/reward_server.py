@@ -1,6 +1,7 @@
 """Reward service for training: score decompiled candidates against the originals.
 
     python3 -m decompilai.reward_server TRAIN.jsonl [--port 8700] [--jobs N] [--setting light]
+        [--bank DIR] [--numeric-strings]
 
 Runs on the CPU machine; the GPU trainer posts batches to it over the private
 network. Bind it to a private address only: it compiles and runs the code it
@@ -13,6 +14,11 @@ GET  /health  -> {"ok": true, "functions": N, "setting": "..."}
 
 Reward: 1.0 when no divergence is found, 0.1 when the candidate compiles but
 diverges, 0.0 when it does not compile or the check is inconclusive.
+
+Opt-in (off by default, so a setting means the same as before): `--bank DIR`
+replays each function's input bank (research/CHECKER-UPGRADES.md) first, and
+/health and /score report the bank's version; `--numeric-strings` gives
+originals that parse numbers numeric string inputs.
 """
 
 import argparse
@@ -23,7 +29,7 @@ import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from multiprocessing import Pool
 
-from .check import check
+from .check import bank_summary, check
 from .humaneval import PRELUDE, candidate_variants
 
 SETTINGS = {
@@ -43,7 +49,7 @@ _FUNCS = {}
 _SETTING = {}
 
 
-def _init(train_path, setting):
+def _init(train_path, setting, bank=None, numeric_strings=False):
     with open(train_path) as f:
         for line in f:
             r = json.loads(line)
@@ -53,6 +59,10 @@ def _init(train_path, setting):
             deps = r["source"].rsplit(r["func_def"], 1)[0] if r.get("func_def") else ""
             _FUNCS[r["id"]] = (r["source"], r["func"], deps)
     _SETTING.update(SETTINGS[setting])
+    if bank:
+        _SETTING["bank"] = bank
+    if numeric_strings:
+        _SETTING["numeric_strings"] = True
 
 
 def _readings(completion, deps):
@@ -86,13 +96,18 @@ def main():
     ap.add_argument("--port", type=int, default=8700)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--setting", default="light", choices=sorted(SETTINGS))
+    ap.add_argument("--bank", default=None,
+                    help="replay the input bank in this directory first (off by default)")
+    ap.add_argument("--numeric-strings", action="store_true",
+                    help="numeric string inputs for originals that parse numbers (off by default)")
     ap.add_argument("--unix", default=None,
                     help="listen on this Unix socket instead of host:port, so the service can run "
                          "in a container with no network (a host-side forwarder such as socat "
                          "exposes it on the private network)")
     a = ap.parse_args()
-    _init(a.train, a.setting)
-    pool = Pool(a.jobs, initializer=_init, initargs=(a.train, a.setting))
+    _init(a.train, a.setting, a.bank, a.numeric_strings)
+    pool = Pool(a.jobs, initializer=_init,
+                initargs=(a.train, a.setting, a.bank, a.numeric_strings))
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, obj):
@@ -105,7 +120,12 @@ def main():
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"ok": True, "functions": len(_FUNCS), "setting": a.setting})
+                health = {"ok": True, "functions": len(_FUNCS), "setting": a.setting}
+                if a.bank:
+                    health["bank"] = bank_summary(a.bank)
+                if a.numeric_strings:
+                    health["numeric_strings"] = True
+                self._send(200, health)
             else:
                 self._send(404, {"error": "not found"})
 
@@ -119,8 +139,11 @@ def main():
                 return self._send(400, {"error": f"bad request: {e}"})
             t0 = time.time()
             out = pool.map(_score, items, chunksize=1)
-            self._send(200, {"rewards": [r for r, _ in out], "verdicts": [v for _, v in out],
-                             "seconds": round(time.time() - t0, 2)})
+            reply = {"rewards": [r for r, _ in out], "verdicts": [v for _, v in out],
+                     "seconds": round(time.time() - t0, 2)}
+            if a.bank:
+                reply["bank_version"] = bank_summary(a.bank)["version"]
+            self._send(200, reply)
 
         def address_string(self):  # a Unix socket peer has no address
             return self.client_address[0] if self.client_address else "unix"

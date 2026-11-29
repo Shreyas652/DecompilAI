@@ -19,7 +19,7 @@ def _gen_expr(t: CType) -> str:
     if t.kind == "char":
         return "vd_gen_char()"
     if t.kind == "bool":
-        return "(_Bool)vd_below(2)"
+        return "vd_gen_bool()"
     if t.kind == "float":
         return f"({t.c_name()})vd_gen_float()"
     if t.is_string:
@@ -90,13 +90,42 @@ def extract_dictionary(src: str, func: str) -> dict:
     }
 
 
-def generate(sig: Signature, dictionary: dict = None) -> str:
+# Library functions that turn strings into numbers. An original that calls
+# one of them gets well-formed numeric strings among its inputs (see
+# vd_gen_numeric in vdec_rt.h). The glibc names cover what compilers emit for
+# them in objects (e.g. __isoc99_sscanf, __isoc23_strtol, __strtol_internal).
+NUMBER_PARSERS = ("atof", "atoi", "atol", "atoll", "strtod", "strtof", "strtold", "strtol",
+                  "strtoll", "strtoul", "strtoull", "strtoimax", "strtoumax", "sscanf")
+_PARSER_RE = re.compile(r"\b(?:" + "|".join(NUMBER_PARSERS) + r")\s*\(")
+
+
+def calls_number_parser(src: str) -> bool:
+    """Whether C source calls a string-to-number function."""
+    return bool(_PARSER_RE.search(src or ""))
+
+
+def symbol_is_number_parser(name: str) -> bool:
+    """Whether an undefined symbol of an object is a string-to-number function."""
+    base = re.sub(r"^__(?:isoc\d+_)?", "", name)
+    base = re.sub(r"(?:_internal|_l)$", "", base)
+    return base in NUMBER_PARSERS
+
+
+def generate(sig: Signature, dictionary: dict = None, numeric: bool = False,
+             loader: bool = False, dispatch: bool = False) -> str:
+    """The harness for `sig`. `numeric` adds numeric strings to string inputs
+    (opt-in: it changes the inputs of every function with a string argument).
+    `loader` calls the function through a pointer that the binary loader
+    (vdec_loader.h) sets, for originals given as executables. `dispatch`
+    also links a candidate as `vd_cand` and calls it instead of the original
+    when VDEC_CAND is set: binary mode's UB probe runs both in one executable,
+    so that reads past an object see the same bytes."""
     types: dict = {}
     for t in sig.params + [sig.ret]:
         if t.kind != "void":
             _collect(t, types)
 
-    lines = []
+    lines = ["#define VD_NUMERIC_STRINGS"] if numeric else []
     d = dictionary or {}
     if d.get("strings") or d.get("ints") or d.get("alpha_digits"):
         ss = d.get("strings") or [""]
@@ -111,12 +140,31 @@ def generate(sig: Signature, dictionary: dict = None) -> str:
             f"static const char vd_dict_alpha_lower[] = {_c_str(d.get('alpha_lower', ''))};",
             f"static const char vd_dict_lits[] = {_c_str(d.get('lits', ''))};",
         ]
+    if loader:
+        lines.append("#define VD_LOADER")
+    if dispatch:
+        lines.append("#define VD_DISPATCH")
     lines += ['#include "vdec_rt.h"', ""]
     # The return type is read as unsigned char for bool, so a candidate that
     # returns any non-zero byte still counts as true.
     ret_decl = "unsigned char" if sig.ret.kind == "bool" else sig.ret_qual
     params = ", ".join(sig.params_qual) if sig.params_qual else "void"
-    lines.append(f"{ret_decl} {sig.name}({params});")
+    if loader or dispatch:
+        fn_t = f"{ret_decl} (*)({params})"
+        lines.append(f"static {ret_decl} (*vd_target)({params});")
+        if dispatch:
+            lines.append(f"{ret_decl} vd_cand({params});")
+            lines.append(f'static void vd_set_target(void *p) {{ vd_target = getenv("VDEC_CAND") '
+                         f'? vd_cand : ({fn_t})p; }}')
+        else:
+            lines.append("static void vd_set_target(void *p) { vd_target = p; }")
+        if dispatch and not loader:
+            lines.append(f"{ret_decl} {sig.name}({params});")
+            lines.append(f"static void *vd_orig_func(void) {{ return (void *){sig.name}; }}")
+        call = "vd_target"
+    else:
+        lines.append(f"{ret_decl} {sig.name}({params});")
+        call = sig.name
     lines.append("")
 
     # Element emitters, declared first because pointer emitters refer to them.
@@ -148,6 +196,7 @@ def generate(sig: Signature, dictionary: dict = None) -> str:
     body = ["static void vd_run_one(int dump_input) {"]
     for i, t in enumerate(sig.params):
         body.append(f"  {t.c_name()} a{i} = {_gen_expr(t)};")
+    body.append("  vd_inputs_ready();")
     body.append("  if (dump_input) {")
     body.append('    vd_emit(" IN");')
     for i, t in enumerate(sig.params):
@@ -156,11 +205,11 @@ def generate(sig: Signature, dictionary: dict = None) -> str:
     body.append("  }")
     args = ", ".join(f"({q})a{i}" for i, q in enumerate(sig.params_qual))
     if sig.ret.kind == "void":
-        body.append(f"  {sig.name}({args});")
+        body.append(f"  {call}({args});")
         body.append("  vd_returned();")
         body.append('  vd_emit(" RET void");')
     else:
-        body.append(f"  {ret_decl} r = {sig.name}({args});")
+        body.append(f"  {ret_decl} r = {call}({args});")
         body.append("  vd_returned();")
         body.append('  vd_emit(" RET");')
         if sig.ret.kind == "bool":
