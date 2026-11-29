@@ -1,0 +1,8 @@
+verified-decompiler checker (working name)
+Copyright 2026 Shreyas Gosavi
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The type names in vdec/runtime/ghidra_prelude.h (undefined4, uint, ...) follow
+the conventions of Ghidra's decompiler output so that its pseudo-C compiles;
+the file contains no Ghidra code.
