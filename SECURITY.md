@@ -8,7 +8,7 @@ output from a language model.
   already runs in a forked child with a timeout, and the candidate is built
   with AddressSanitizer, but that is not a sandbox.
 - Mount only the directory with the files to check.
-- The reward server (`python3 -m vdec.reward_server`) compiles code that
+- The reward server (`python3 -m decompilai.reward_server`) compiles code that
   arrives over HTTP or a Unix socket. Never expose it to a public network:
   bind it to a Unix socket or a private address only.
 

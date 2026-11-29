@@ -1,7 +1,9 @@
-# vdec-checker
+# DecompilAI
 
-Check whether decompiled C code **behaves like the original function**, without
-any tests.
+AI decompilation, checked for behaviour, not just tests.
+
+DecompilAI checks whether decompiled C code **behaves like the original
+function**, without any tests.
 
 A rewrite can compile and pass a function's shipped tests yet still behave
 differently on other inputs. This checker runs the original and the candidate
@@ -21,9 +23,9 @@ You need Docker. The checker compiles and runs the code it is given, so always
 use the image and `--network none` (see [SECURITY.md](SECURITY.md)).
 
 ```sh
-docker build -t vdec-checker .
+docker build -t decompilai .
 docker run --rm --network none -v "$PWD/examples:/data:ro" -e VDEC_CACHE=/tmp/cache \
-  vdec-checker python3 -m vdec.check --orig orig.c --cand cand_bad.c
+  decompilai python3 -m decompilai.check --orig orig.c --cand cand_bad.c
 ```
 
 `cand_bad.c` has an off-by-one bound. The checker finds the input that shows
@@ -105,8 +107,8 @@ it:
 - **Command line:**
 
   ```sh
-  python3 -m vdec.check --orig orig.c --cand cand.c --func func0 [-n 2000] [--seed 1] \
-      [--prelude vdec/runtime/ghidra_prelude.h] [--corpus-seconds 20]
+  python3 -m decompilai.check --orig orig.c --cand cand.c --func func0 [-n 2000] [--seed 1] \
+      [--prelude decompilai/runtime/ghidra_prelude.h] [--corpus-seconds 20]
   ```
 
   `--prelude` force-includes a header into the candidate. The bundled
@@ -115,7 +117,7 @@ it:
 - **Python:**
 
   ```python
-  from vdec.check import check
+  from decompilai.check import check
   result = check(orig_src, cand_src, func="func0", n=1000, corpus_seconds=20)
   print(result["verdict"])
   ```
@@ -130,8 +132,8 @@ See [docs/USAGE.md](docs/USAGE.md) for:
 ## Tests
 
 ```sh
-docker build -t vdec-checker .
-docker run --rm --network none vdec-checker python3 -m unittest discover -s /opt/vdec-checker/tests -v
+docker build -t decompilai .
+docker run --rm --network none decompilai python3 -m unittest discover -s /opt/decompilai/tests -v
 ```
 
 ## Responsible use

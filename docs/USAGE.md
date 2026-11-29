@@ -1,11 +1,11 @@
 # Using the checker
 
-All commands run inside the Docker image (`docker build -t vdec-checker .`).
+All commands run inside the Docker image (`docker build -t decompilai .`).
 The image puts the checker on `PYTHONPATH` and uses `/data` as its working
 directory, so mount your files there.
 
 ```sh
-docker run --rm --network none -v "$PWD:/data" vdec-checker python3 -m vdec.check ...
+docker run --rm --network none -v "$PWD:/data" decompilai python3 -m decompilai.check ...
 ```
 
 The corpus cache is written to `./cache` under the working directory. To use a
@@ -15,7 +15,7 @@ read-only mount, set `VDEC_CACHE` to a writable path, for example
 ## `check()`: the Python API
 
 ```python
-from vdec.check import check
+from decompilai.check import check
 
 result = check(orig_src, cand_src, func="func0", n=2000, seed=1, prelude=None,
                budget_ms=60000, corpus_seconds=0)
@@ -28,7 +28,7 @@ result = check(orig_src, cand_src, func="func0", n=2000, seed=1, prelude=None,
 | `n` | 2000 | number of random inputs. Inputs are numbered from the seed, so a smaller `n` runs a prefix of the same set |
 | `seed` | 1 | seed for the random inputs |
 | `min_valid` | 20 | fewer valid inputs than this gives `inconclusive` |
-| `prelude` | None | header force-included into the candidate, e.g. `vdec/runtime/ghidra_prelude.h` for Ghidra pseudo-C |
+| `prelude` | None | header force-included into the candidate, e.g. `decompilai/runtime/ghidra_prelude.h` for Ghidra pseudo-C |
 | `budget_ms` | 60000 | time budget for the original's runs; the candidate gets twice this |
 | `use_dictionary` | True | add the original's constants (and their neighbours) to the inputs |
 | `corpus_seconds` | 0 | build a libFuzzer corpus of the original for this long, or reuse a cached one |
@@ -79,7 +79,7 @@ measurements it accepted 0.86–2% of outputs that the full setting rejects.
 ## Batch reward server (for RL training)
 
 ```sh
-python3 -m vdec.reward_server TRAIN.jsonl --unix /run/reward.sock --jobs 32 [--setting light]
+python3 -m decompilai.reward_server TRAIN.jsonl --unix /run/reward.sock --jobs 32 [--setting light]
 ```
 
 - **Input:** `TRAIN.jsonl` has one function per line:
@@ -97,7 +97,7 @@ python3 -m vdec.reward_server TRAIN.jsonl --unix /run/reward.sock --jobs 32 [--s
 
 ## HumanEval-Decompile
 
-`vdec.humaneval` runs the checker over HumanEval-Decompile, the benchmark from
+`decompilai.humaneval` runs the checker over HumanEval-Decompile, the benchmark from
 [LLM4Decompile](https://github.com/albertan017/LLM4Decompile) (MIT licence).
 
 1. Download `decompile-eval-executable-gcc-ghidra.json` from that repository.
@@ -105,10 +105,10 @@ python3 -m vdec.reward_server TRAIN.jsonl --unix /run/reward.sock --jobs 32 [--s
 3. Run:
 
 ```sh
-python3 -m vdec.humaneval self      # each original against itself: should never diverge
-python3 -m vdec.humaneval mutants   # injected bugs: checker against the shipped tests
-python3 -m vdec.humaneval ghidra    # Ghidra's pseudo-C against the original
-python3 -m vdec.humaneval model GEN.jsonl   # a model's outputs: {"task_id", "opt", "output"} per line
+python3 -m decompilai.humaneval self      # each original against itself: should never diverge
+python3 -m decompilai.humaneval mutants   # injected bugs: checker against the shipped tests
+python3 -m decompilai.humaneval ghidra    # Ghidra's pseudo-C against the original
+python3 -m decompilai.humaneval model GEN.jsonl   # a model's outputs: {"task_id", "opt", "output"} per line
 ```
 
 - `VDEC_JOBS` sets the parallelism.

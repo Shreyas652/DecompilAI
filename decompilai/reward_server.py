@@ -1,6 +1,6 @@
 """Reward service for training: score decompiled candidates against the originals.
 
-    python3 -m vdec.reward_server TRAIN.jsonl [--port 8700] [--jobs N] [--setting light]
+    python3 -m decompilai.reward_server TRAIN.jsonl [--port 8700] [--jobs N] [--setting light]
 
 Runs on the CPU machine; the GPU trainer posts batches to it over the private
 network. Bind it to a private address only: it compiles and runs the code it

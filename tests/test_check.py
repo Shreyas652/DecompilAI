@@ -1,14 +1,14 @@
 """Checker tests. They compile C with clang and its sanitizers, so run them in
 the Docker image:
 
-    docker build -t vdec-checker .
-    docker run --rm --network none vdec-checker python3 -m unittest discover -s /opt/vdec-checker/tests -v
+    docker build -t decompilai .
+    docker run --rm --network none decompilai python3 -m unittest discover -s /opt/decompilai/tests -v
 """
 
 import os
 import unittest
 
-from vdec.check import check
+from decompilai.check import check
 
 CASES = os.path.join(os.path.dirname(__file__), "cases")
 N = 300  # inputs per check; small, so the suite stays fast
@@ -101,7 +101,7 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(run(orig, cand)["verdict"], "no_divergence_found")
 
     def test_ghidra_types_with_prelude(self):
-        from vdec.humaneval import PRELUDE
+        from decompilai.humaneval import PRELUDE
         orig = "unsigned int func0(unsigned int x) { return x ^ (x >> 1); }"
         cand = "uint func0(uint param_1) { return param_1 ^ param_1 >> 1; }"
         self.assertEqual(run(orig, cand, prelude=PRELUDE)["verdict"], "no_divergence_found")

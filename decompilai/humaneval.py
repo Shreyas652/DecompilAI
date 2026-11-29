@@ -1,8 +1,8 @@
 """Run the checker over HumanEval-Decompile.
 
-    python3 -m vdec.humaneval self    -> each original against itself
-    python3 -m vdec.humaneval mutants -> simple injected bugs, checker vs shipped tests
-    python3 -m vdec.humaneval ghidra  -> Ghidra pseudo-C against the original
+    python3 -m decompilai.humaneval self    -> each original against itself
+    python3 -m decompilai.humaneval mutants -> simple injected bugs, checker vs shipped tests
+    python3 -m decompilai.humaneval ghidra  -> Ghidra pseudo-C against the original
 
 Writes JSON lines to results/<mode>.jsonl.
 """
@@ -143,7 +143,7 @@ def main():
     os.makedirs("results", exist_ok=True)
     all_rows = [r for opt in ("O0", "O1", "O2", "O3") for r in load(opt)]
     if mode == "model":
-        # python3 -m vdec.humaneval model results/gen/<name>.jsonl
+        # python3 -m decompilai.humaneval model results/gen/<name>.jsonl
         gen_path = sys.argv[2]
         by_key = {(r["task_id"], r["type"]): r for r in all_rows}
         with open(gen_path) as f:

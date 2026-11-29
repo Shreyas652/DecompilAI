@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vdec-checker"
+name = "decompilai"
 version = "0.1.0"
 description = "Check whether decompiled C code behaves like the original function, without tests"
 readme = "README.md"
@@ -21,7 +21,7 @@ classifiers = [
 ]
 
 [tool.setuptools]
-packages = ["vdec"]
+packages = ["decompilai"]
 
 [tool.setuptools.package-data]
-vdec = ["runtime/*.h"]
+decompilai = ["runtime/*.h"]

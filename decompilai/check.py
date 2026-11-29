@@ -1,8 +1,8 @@
 """Differential behaviour check of a candidate C function against an original.
 
-Run inside the vdec-tool container (clang 18 with ASan/UBSan):
+Run inside the DecompilAI Docker image (clang 18 with ASan/UBSan):
 
-    python3 -m vdec.check --orig orig.c --cand cand.c --func func0
+    python3 -m decompilai.check --orig orig.c --cand cand.c --func func0
 
 Prints a JSON verdict: no_compile, diverges, no_divergence_found,
 inconclusive, unsupported or error_original. "no_divergence_found" is not a
