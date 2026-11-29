@@ -49,7 +49,7 @@ _FUNCS = {}
 _SETTING = {}
 
 
-def _init(train_path, setting, bank=None, numeric_strings=False):
+def _init(train_path, setting, bank=None, numeric_strings=False, bank_record=False):
     with open(train_path) as f:
         for line in f:
             r = json.loads(line)
@@ -61,6 +61,8 @@ def _init(train_path, setting, bank=None, numeric_strings=False):
     _SETTING.update(SETTINGS[setting])
     if bank:
         _SETTING["bank"] = bank
+        if bank_record:  # C2: inputs that expose a divergence are added to the bank
+            _SETTING["bank_record"] = True
     if numeric_strings:
         _SETTING["numeric_strings"] = True
 
@@ -74,19 +76,26 @@ def _readings(completion, deps):
 
 
 def _score(item):
-    fid, completion = item
+    """(reward, verdict, counterexample or None). With `details`, a diverging
+    candidate's first counterexample is returned (C3 repair prompts); it costs
+    one extra run of the original, only for diverging candidates."""
+    fid, completion = item[0], item[1]
+    details = len(item) > 2 and item[2]
     if fid not in _FUNCS:
-        return 0.0, "unknown_id"
+        return 0.0, "unknown_id", None
     src, func, deps = _FUNCS[fid]
-    v = "no_compile"
+    v, first = "no_compile", None
+    setting = dict(_SETTING, details=True) if details else _SETTING
     for cand in dict.fromkeys(_readings(completion, deps)):  # unique, in order
         try:
-            v = check(src, cand, func=func, prelude=PRELUDE, **_SETTING)["verdict"]
+            res = check(src, cand, func=func, prelude=PRELUDE, **setting)
+            v = res["verdict"]
+            first = res.get("first") if details and v == "diverges" else None
         except Exception as e:  # a bad candidate must never take the service down
             v = "error:" + type(e).__name__
         if v != "no_compile":
             break
-    return REWARD.get(v, 0.0), v
+    return REWARD.get(v, 0.0), v, first
 
 
 def main():
@@ -100,14 +109,18 @@ def main():
                     help="replay the input bank in this directory first (off by default)")
     ap.add_argument("--numeric-strings", action="store_true",
                     help="numeric string inputs for originals that parse numbers (off by default)")
+    ap.add_argument("--bank-record", action="store_true",
+                    help="with --bank: add inputs that expose a divergence to the bank (C2; off by default)")
     ap.add_argument("--unix", default=None,
                     help="listen on this Unix socket instead of host:port, so the service can run "
                          "in a container with no network (a host-side forwarder such as socat "
                          "exposes it on the private network)")
     a = ap.parse_args()
-    _init(a.train, a.setting, a.bank, a.numeric_strings)
+    if a.bank_record and not a.bank:
+        ap.error("--bank-record needs --bank")
+    _init(a.train, a.setting, a.bank, a.numeric_strings, a.bank_record)
     pool = Pool(a.jobs, initializer=_init,
-                initargs=(a.train, a.setting, a.bank, a.numeric_strings))
+                initargs=(a.train, a.setting, a.bank, a.numeric_strings, a.bank_record))
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, obj):
@@ -134,13 +147,16 @@ def main():
                 return self._send(404, {"error": "not found"})
             try:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                items = [(it["id"], it["completion"]) for it in req["items"]]
-            except (ValueError, KeyError, TypeError) as e:
+                details = bool(req.get("details"))
+                items = [(it["id"], it["completion"], details) for it in req["items"]]
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
                 return self._send(400, {"error": f"bad request: {e}"})
             t0 = time.time()
             out = pool.map(_score, items, chunksize=1)
-            reply = {"rewards": [r for r, _ in out], "verdicts": [v for _, v in out],
+            reply = {"rewards": [r for r, _, _ in out], "verdicts": [v for _, v, _ in out],
                      "seconds": round(time.time() - t0, 2)}
+            if details:
+                reply["details"] = [d for _, _, d in out]
             if a.bank:
                 reply["bank_version"] = bank_summary(a.bank)["version"]
             self._send(200, reply)
