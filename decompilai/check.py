@@ -56,7 +56,7 @@ FLOAT_REL = 1e-5
 FLOAT_ABS = 1e-6
 
 
-def _compile(work, name, harness_c, src, extra, include=None):
+def _compile(work, name, harness_c, src, extra, include=None, objs=()):
     obj = os.path.join(work, name + ".o")
     exe = os.path.join(work, name)
     cmd = ["clang", *BASE_FLAGS, *extra, "-c", src, "-o", obj]
@@ -65,7 +65,7 @@ def _compile(work, name, harness_c, src, extra, include=None):
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         return None, p.stderr
-    link = ["clang", *BASE_FLAGS, *extra, "-I", RUNTIME, harness_c, obj, "-lm", "-o", exe]
+    link = ["clang", *BASE_FLAGS, *extra, "-I", RUNTIME, harness_c, obj, *objs, "-lm", "-o", exe]
     p = subprocess.run(link, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         return None, p.stderr
@@ -106,11 +106,12 @@ def _dict_file(path, dictionary):
             f.write(f'"{esc}"\n')
 
 
-def build_corpus(orig_src, func, harness_c, dictionary, seconds=20, jobs=2, cache_only=False):
+def build_corpus(orig_src, func, harness_c, dictionary, seconds=20, jobs=2, cache_only=False,
+                 key=None):
     """Coverage-guided exploration of the original with libFuzzer. Inputs that
     reach new code and do not crash are kept. The corpus is cached by the
-    hash of the original, so later checks replay the same inputs."""
-    key = func_key(orig_src, func)
+    hash of the original (or `key`), so later checks replay the same inputs."""
+    key = key or func_key(orig_src, func)
     out = os.path.join(CACHE, "corpus", key)
     if os.path.isdir(out) and os.listdir(out):
         return out
@@ -206,8 +207,31 @@ def _tok_equal(a: str, b: str) -> bool:
     return False
 
 
+def _calls_unordered(tokens: list) -> list:
+    """Opt-in callee models: their calls compared as a multiset, not in order.
+
+    A model's answer depends only on the input, the callee and the arguments,
+    so the order of calls changes nothing it returns; and C leaves the order
+    in which a call's arguments are evaluated unspecified (gcc evaluates
+    `f(a(), b())` right to left, clang left to right). Records without
+    modelled calls are unchanged."""
+    if "CALL" not in tokens:
+        return tokens
+    calls, rest, cur = [], [], None
+    for t in tokens:
+        if t == "CALL":
+            cur = [t]
+            calls.append(cur)
+        elif cur is not None and t != "RET":
+            cur.append(t)
+        else:
+            cur = None
+            rest.append(t)
+    return [t for c in sorted(calls, key=" ".join) for t in c] + rest
+
+
 def _rec_equal(a: str, b: str) -> bool:
-    ta, tb = a.split(), b.split()
+    ta, tb = _calls_unordered(a.split()), _calls_unordered(b.split())
     return len(ta) == len(tb) and all(_tok_equal(x, y) for x, y in zip(ta, tb))
 
 
@@ -303,11 +327,13 @@ class _Original:
 
     def __init__(self, work, orig_src, func, prelude=None, use_dictionary=True,
                  numeric_strings=False, orig_binary=None, signature=None,
-                 signature_prelude=None, binary_dictionary=True):
+                 signature_prelude=None, binary_dictionary=True, structs=False,
+                 callees=False):
         self.work, self.func, self.src = work, func, orig_src
         self.binary = orig_binary
         self.kind = "source"
         self.stubs = []
+        self.callee_info = {}  # opt-in callees: {"linked": [...], "modelled": [...]}
         self.exe = None
         self.error = None  # (verdict, field, text) when the original cannot be used
         orig_c = None
@@ -325,9 +351,10 @@ class _Original:
                 return
         try:
             if signature:
-                self.sig = read_signature_decl(signature, func, signature_prelude)
+                self.sig = read_signature_decl(signature, func, signature_prelude,
+                                               structs=structs, callees=callees)
             elif orig_c is not None:
-                self.sig = read_signature(orig_c, func)
+                self.sig = read_signature(orig_c, func, structs=structs, callees=callees)
             else:
                 raise Unsupported("binary mode needs the function's signature")
         except Unsupported as e:
@@ -366,17 +393,42 @@ class _Original:
                 f.write(generate(self.sig, self.dictionary, numeric=self.numeric))
         self.key = (func_key(orig_src, func) if orig_binary is None
                     else binary_key(orig_binary, func, self.sig_text))
+        if self.sig.records or self.sig.functions:
+            # The opt-in generators read fuzzer bytes and tapes differently.
+            self.key = hashlib.sha256(f"{self.key}+structs+callees".encode()).hexdigest()[:20]
+        self.env_objs = []
+        # Opt-in structs and callees: local variables start as zero on both
+        # sides. Reading one before writing it is undefined behaviour that the
+        # sanitizers miss, and real code does it (e.g. a kernel macro turned
+        # into a call that receives an unset `flags`); without this, the
+        # original's two builds disagree with each other.
+        self.extra = (["-ftrivial-auto-var-init=zero"]
+                      if orig_binary is None and (self.sig.records or self.sig.functions) else [])
+        self.models = []
         if orig_binary is None:
-            exe, err = _compile(work, "orig", self.harness_c, orig_c, ORIG_FLAGS)
+            exe, err = _compile(work, "orig", self.harness_c, orig_c, ORIG_FLAGS + self.extra)
+            if callees and self.sig.functions:
+                try:
+                    exe, err = self._callees(work, orig_c, func, exe, err)
+                except Unsupported as e:
+                    self.error = ("unsupported", "reason", str(e))
+                    return
         elif self.kind == "object":
             from .binary import BinaryError, link_object, prepare_object
 
             try:
                 self.obj = prepare_object(work, orig_binary, func)
+                if callees and self.sig.functions:
+                    self._binary_models(orig_binary)
                 exe, err, self.stubs = link_object(work, "orig", self.harness_c, self.obj,
                                                    BASE_FLAGS, BIN_HARNESS_FLAGS)
+                if exe and callees:
+                    self._binary_env(work, orig_binary, func)
             except BinaryError as e:
                 exe, err = None, str(e)
+            except Unsupported as e:
+                self.error = ("unsupported", "reason", str(e))
+                return
         else:
             from .binary import BinaryError, copy_executable, defines
 
@@ -393,6 +445,75 @@ class _Original:
             return
         self.exe = exe
 
+    def _callees(self, work, orig_c, func, exe, err):
+        """Opt-in callees (source mode). Functions the original declares but
+        nobody defines (they show up as undefined at link time) get models in
+        the harness; the original's other defined functions are given to the
+        candidate as weak definitions, so it calls the original's callees
+        unless it defines them itself. Returns the original's (exe, err)."""
+        from .binary import _UNDEF_RE
+
+        declared = {n for n, f in self.sig.functions.items() if not f.defined}
+        models = []
+        if not exe:
+            missing = set(_UNDEF_RE.findall(err or ""))
+            if not missing:
+                return exe, err
+            unknown = sorted(missing - declared)
+            if unknown:
+                raise Unsupported("undefined symbols the original does not declare as "
+                                  "functions: " + ", ".join(unknown[:8]))
+            models = [self.sig.functions[n] for n in sorted(missing)]
+            with open(self.harness_c, "w") as f:
+                f.write(generate(self.sig, self.dictionary, numeric=self.numeric, models=models))
+            exe, err = _compile(work, "orig", self.harness_c, orig_c, ORIG_FLAGS + self.extra)
+            if not exe:
+                return exe, err
+        defined = sorted(n for n, f in self.sig.functions.items() if f.defined)
+        if defined:
+            self.env_objs = [_callee_object(work, orig_c, func, self.extra)]
+        self.callee_info = {"linked": defined, "modelled": [m.name for m in models]}
+        return exe, err
+
+    def _binary_models(self, orig_binary):
+        """Opt-in callees, binary object: the functions the object calls but
+        does not define, and that the signature declares, get models in the
+        harness (instead of stubs that abort)."""
+        from .binary import _UNDEF_RE
+
+        # Only what the C library does not provide (as in source mode, where
+        # the failed link says which): a trial link of the harness and object.
+        trial = subprocess.run(["clang", *BASE_FLAGS, *BIN_HARNESS_FLAGS, "-I", RUNTIME,
+                                self.harness_c, self.obj, "-lm", "-o",
+                                os.path.join(self.work, "trial")],
+                               capture_output=True, text=True, timeout=120)
+        missing = set(_UNDEF_RE.findall(trial.stderr))
+        # A variadic callee keeps its stub (inputs that reach it are invalid).
+        self.models = [f for n, f in sorted(self.sig.functions.items())
+                       if not f.defined and n in missing and not f.variadic]
+        if self.models:
+            with open(self.harness_c, "w") as f:
+                f.write(generate(self.sig, self.dictionary, numeric=self.numeric,
+                                 models=self.models))
+
+    def _binary_env(self, work, orig_binary, func):
+        """Opt-in callees, binary object: the object's other functions, weak,
+        for the candidate to call; and the stubs, weak too."""
+        nm = subprocess.run(["llvm-nm", "--defined-only", orig_binary], capture_output=True,
+                            text=True, timeout=60)
+        linked = sorted({r[-1] for r in (line.split() for line in nm.stdout.splitlines())
+                         if len(r) >= 3 and r[-2] in "Tt" and r[-1] != func
+                         and re.fullmatch(r"[A-Za-z_]\w*", r[-1])})
+        self.env_objs = [_weak_env(work, orig_binary, func, "binary_callees.o")]
+        stubs_o = os.path.join(work, "orig_stubs.o")
+        if self.stubs and os.path.exists(stubs_o):
+            weak = os.path.join(work, "orig_stubs_weak.o")
+            if subprocess.run(["llvm-objcopy", "--weaken", stubs_o, weak],
+                              capture_output=True, timeout=60).returncode == 0:
+                self.env_objs.append(weak)
+        self.callee_info = {"linked": linked, "modelled": [m.name for m in self.models],
+                            "stubbed": [s["symbol"] for s in self.stubs if s["kind"] == "function"]}
+
     def env(self):
         """Extra environment for running the original's harness."""
         if self.kind == "executable":
@@ -405,6 +526,39 @@ class _Original:
         if self.stubs:
             out["stubs"] = self.stubs
         return out
+
+
+def _callee_object(work, orig_c, func, extra=()):
+    """The original's other functions, for linking into the candidate: the
+    original compiled like the candidate, with `func` renamed out of the way,
+    file-local (static) functions and variables made global, and every
+    definition weak, so the candidate's own definitions win."""
+    raw = os.path.join(work, "callees_raw.o")
+    p = subprocess.run(["clang", *BASE_FLAGS, *CAND_FLAGS, *extra, "-c", orig_c, "-o", raw],
+                       capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        raise Unsupported("the original's callees do not compile: " + p.stderr[-300:])
+    return _weak_env(work, raw, func, "callees.o")
+
+
+def _weak_env(work, raw, func, name):
+    """An object's definitions for linking into the candidate: `func` renamed
+    out of the way, file-local symbols made global, everything weak."""
+    out = os.path.join(work, name)
+    nm = subprocess.run(["llvm-nm", "--defined-only", raw], capture_output=True, text=True,
+                        timeout=60)
+    local = sorted({r[-1] for r in (line.split() for line in nm.stdout.splitlines())
+                    if len(r) >= 3 and r[-2] in "tdbr" and re.fullmatch(r"[A-Za-z_]\w*", r[-1])})
+    args = [f"--redefine-sym={func}=vd_orig_shadow_{func}"]
+    args += [f"--globalize-symbol={n}" for n in local if n != func]
+    p = subprocess.run(["llvm-objcopy", *args, raw, out + ".tmp"], capture_output=True,
+                       text=True, timeout=60)
+    if p.returncode == 0:
+        p = subprocess.run(["llvm-objcopy", "--weaken", out + ".tmp", out], capture_output=True,
+                           text=True, timeout=60)
+    if p.returncode != 0:
+        raise Unsupported("llvm-objcopy failed on the callees: " + p.stderr[-300:])
+    return out
 
 
 def _link_harness(work, name, harness_c, extra):
@@ -448,7 +602,8 @@ def _explain_exes(work, cand_c, orig, prelude):
     disp_c = os.path.join(work, "harness_dispatch.c")
     with open(disp_c, "w") as f:
         f.write(generate(orig.sig, orig.dictionary, numeric=orig.numeric,
-                         loader=orig.kind == "executable", dispatch=True))
+                         loader=orig.kind == "executable", dispatch=True,
+                         models=getattr(orig, "models", None) or None))
     exes = []
     for cc, opt in EXPLAIN_BUILDS:
         name = f"explain_{cc}{opt[1:]}"
@@ -594,7 +749,8 @@ def check(orig_src: str, cand_src: str, func: str = "func0", n: int = 2000,
           trace: bool = False, corpus_cache_only: bool = False,
           numeric_strings: bool = False, bank=None, bank_record: bool = False,
           orig_binary: str = None, signature: str = None, signature_prelude: str = None,
-          binary_dictionary: bool = True, ub_probe: bool = True) -> dict:
+          binary_dictionary: bool = True, ub_probe: bool = True,
+          structs: bool = False, callees: bool = False) -> dict:
     """Compare the candidate with the original on the same inputs.
 
     The defaults are the full check used for measurements. A reward during
@@ -620,6 +776,12 @@ def check(orig_src: str, cand_src: str, func: str = "func0", n: int = 2000,
       from `orig_src` instead, for validation). No libFuzzer corpus is used.
       With `ub_probe`, divergences only on inputs where the candidate itself
       has undefined behaviour give "unverifiable" (see _probe).
+    - `structs` (source mode): functions that take pointers to structs, such
+      as lists and trees, instead of "unsupported" (docs/STRUCTS-
+      CALLEES.md). The result's "structs" lists the struct types generated.
+    - `callees` (source mode): the candidate is linked with the original's
+      other functions as its callees, and functions the original only
+      declares are modelled. The result's "callees" says which is which.
     """
     import time
     t_start = time.time()
@@ -632,15 +794,17 @@ def check(orig_src: str, cand_src: str, func: str = "func0", n: int = 2000,
         orig = _Original(work, orig_src, func, prelude=prelude, use_dictionary=use_dictionary,
                          numeric_strings=numeric_strings, orig_binary=orig_binary,
                          signature=signature, signature_prelude=signature_prelude,
-                         binary_dictionary=binary_dictionary)
+                         binary_dictionary=binary_dictionary, structs=structs,
+                         callees=callees)
         tag = {"mode": "binary"} if binary else {}
         if orig.error:
             verdict, field, text = orig.error
             return {"verdict": verdict, field: text, **tag}
         harness_c, orig_exe = orig.harness_c, orig.exe
         t_cc = time.time()
-        cand_exe, err = _compile(work, "cand", orig.cand_harness_c, cand_c, CAND_FLAGS,
-                                 include=prelude)
+        cand_exe, err = _compile(work, "cand", orig.cand_harness_c, cand_c,
+                                 CAND_FLAGS + getattr(orig, "extra", []),
+                                 include=prelude, objs=orig.env_objs)
         t_cc = round(time.time() - t_cc, 3)
         if not cand_exe:
             return {"verdict": "no_compile", "detail": err[-800:],
@@ -654,7 +818,7 @@ def check(orig_src: str, cand_src: str, func: str = "func0", n: int = 2000,
         corpus = None
         if corpus_seconds and not binary:
             corpus = build_corpus(orig_src, func, harness_c, orig.dictionary, corpus_seconds,
-                                  cache_only=corpus_cache_only)
+                                  cache_only=corpus_cache_only, key=orig.key)
         bank_dir = os.path.join(bank_root(bank), orig.key) if bank else None
         bank_before = bank_version(bank_dir) if bank else None
         use_bank = bool(bank and bank_before[1])
@@ -731,6 +895,10 @@ def check(orig_src: str, cand_src: str, func: str = "func0", n: int = 2000,
                 result["ub_probe"] = probe_info
         if numeric_strings:
             result["numeric_strings"] = orig.numeric
+        if orig.sig.records:
+            result["structs"] = sorted(orig.sig.records)
+        if orig.callee_info:
+            result["callees"] = orig.callee_info
         if bank:
             result["bank"] = {"version": bank_before[0], "inputs": n_bank}
         if trace:
@@ -804,7 +972,8 @@ def check(orig_src: str, cand_src: str, func: str = "func0", n: int = 2000,
 
 def bank_add(orig_src, func, indices, seed=1, n=2000, bank=True, use_dictionary=True,
              numeric_strings=False, corpus_seconds=0, prelude=None, orig_binary=None,
-             signature=None, signature_prelude=None, binary_dictionary=True):
+             signature=None, signature_prelude=None, binary_dictionary=True,
+             structs=False, callees=False):
     """Add inputs, by their index in a check's result (e.g. result["first"]
     ["index"]), to the function's bank. The generator options must be those of
     the check that produced the indices. Returns (inputs added, bank version)."""
@@ -813,13 +982,14 @@ def bank_add(orig_src, func, indices, seed=1, n=2000, bank=True, use_dictionary=
         orig = _Original(work, orig_src, func, prelude=prelude, use_dictionary=use_dictionary,
                          numeric_strings=numeric_strings, orig_binary=orig_binary,
                          signature=signature, signature_prelude=signature_prelude,
-                         binary_dictionary=binary_dictionary)
+                         binary_dictionary=binary_dictionary, structs=structs,
+                         callees=callees)
         if orig.error:
             raise ValueError(f"cannot build the original: {orig.error[2][:300]}")
         corpus = None
         if corpus_seconds and orig_binary is None and any(CORPUS_OFFSET <= i < BANK_OFFSET for i in indices):
             corpus = build_corpus(orig_src, func, orig.harness_c, orig.dictionary,
-                                  corpus_seconds, cache_only=True)
+                                  corpus_seconds, cache_only=True, key=orig.key)
         bank_dir = os.path.join(bank_root(bank), orig.key)
         added = _record(orig.exe, list(indices), n, seed, corpus, bank_dir, work, orig.env())
         return added, bank_version(bank_dir)[0]
@@ -866,16 +1036,23 @@ def main():
     ap.add_argument("--bank", default=None, help="input bank directory (replayed first)")
     ap.add_argument("--bank-record", action="store_true",
                     help="add this check's diverging inputs to the bank")
+    ap.add_argument("--structs", action="store_true",
+                    help="support pointers to structs (lists, trees) and structs by value")
+    ap.add_argument("--callees", action="store_true",
+                    help="link the original's helpers into the candidate; model declared callees")
+    ap.add_argument("--signature-file", default=None,
+                    help="read --signature from a file (e.g. struct definitions plus the declaration)")
     a = ap.parse_args()
     if not a.orig and not a.orig_binary:
         ap.error("give --orig or --orig-binary")
     orig = open(a.orig).read() if a.orig else None
     with open(a.cand) as f:
         cand = f.read()
+    signature = open(a.signature_file).read() if a.signature_file else a.signature
     print(json.dumps(check(orig, cand, a.func, a.n, a.seed, prelude=a.prelude,
                            corpus_seconds=a.corpus_seconds, numeric_strings=a.numeric_strings,
                            bank=a.bank, bank_record=a.bank_record, orig_binary=a.orig_binary,
-                           signature=a.signature), indent=2))
+                           signature=signature, structs=a.structs, callees=a.callees), indent=2))
 
 
 if __name__ == "__main__":

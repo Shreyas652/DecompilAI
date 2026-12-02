@@ -123,6 +123,9 @@ These `check()` options are off by default. With them off, verdicts are unchange
   `strtol` and so on), some string inputs become numeric strings such as "2.5".
 - **`bank=`, `bank_record=True`:** a per-function bank of inputs that once exposed
   a divergence. The bank is replayed before all other inputs.
+- **`structs=True`, `callees=True`:** structs (lists, trees, records) and
+  functions that call other functions, in source and binary mode. See
+  [STRUCTS-CALLEES.md](STRUCTS-CALLEES.md).
 - **`orig_binary=`, `signature=`:** check against a compiled original, either an
   ELF object or an executable, instead of its source.
   - This is not yet reliable enough to depend on. It agrees with source mode on

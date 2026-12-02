@@ -45,7 +45,18 @@ static uint8_t vd_take1(void) {
 
 /* ---------- deterministic random numbers (splitmix64) ---------- */
 static uint64_t vd_rng_state;
+/* Opt-in callee models: while a modelled callee builds its return value,
+ * random numbers come from a stream of its own (vd_stub_state), seeded from
+ * the input and the call, and are not read from or written to the tape. */
+static int vd_stub_mode;
+static uint64_t vd_stub_state;
 static uint64_t vd_rng(void) {
+  if (vd_stub_mode) {
+    uint64_t z = (vd_stub_state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  }
   if (vd_byte_mode) {
     uint64_t v;
     vd_take(&v, 8);
@@ -411,37 +422,37 @@ static void vd_seed_input(uint64_t seed, long i) {
 }
 
 static long long vd_gen_int(int bits, int is_signed) {
-  if (vd_tape_mode)
+  if (vd_tape_mode && !vd_stub_mode)
     return strtoll(vd_tape_get('i'), NULL, 10);
   long long v = vd_gen_int_raw(bits, is_signed);
-  if (vd_tape_out)
+  if (vd_tape_out && !vd_stub_mode)
     fprintf(vd_tape_out, "i %lld\n", v);
   return v;
 }
 
 static double vd_gen_float(void) {
-  if (vd_tape_mode)
+  if (vd_tape_mode && !vd_stub_mode)
     return strtod(vd_tape_get('f'), NULL);
   double v = vd_gen_float_raw();
-  if (vd_tape_out)
+  if (vd_tape_out && !vd_stub_mode)
     fprintf(vd_tape_out, "f %a\n", v);
   return v;
 }
 
 static char vd_gen_char(void) {
-  if (vd_tape_mode)
+  if (vd_tape_mode && !vd_stub_mode)
     return (char)atoi(vd_tape_get('c'));
   char v = vd_gen_char_raw();
-  if (vd_tape_out)
+  if (vd_tape_out && !vd_stub_mode)
     fprintf(vd_tape_out, "c %d\n", (int)v);
   return v;
 }
 
 static _Bool vd_gen_bool(void) {
-  if (vd_tape_mode)
+  if (vd_tape_mode && !vd_stub_mode)
     return atoi(vd_tape_get('b')) != 0;
   _Bool v = (_Bool)vd_below(2);
-  if (vd_tape_out)
+  if (vd_tape_out && !vd_stub_mode)
     fprintf(vd_tape_out, "b %d\n", (int)v);
   return v;
 }
@@ -452,7 +463,7 @@ static int vd_hexval(char c) {
 }
 
 static char *vd_gen_string(int is_const) {
-  if (vd_tape_mode) {
+  if (vd_tape_mode && !vd_stub_mode) {
     const char *v = vd_tape_get('s');
     size_t len = 0;
     while (v + 2 * len + 1 < vd_tape_end && vd_hexval(v[2 * len]) >= 0 &&
@@ -466,13 +477,82 @@ static char *vd_gen_string(int is_const) {
     return s;
   }
   char *s = vd_gen_string_raw(is_const);
-  if (vd_tape_out) {
+  if (vd_tape_out && !vd_stub_mode) {
     fputs("s ", vd_tape_out);
     for (const unsigned char *p = (const unsigned char *)s; *p; p++)
       fprintf(vd_tape_out, "%02x", *p);
     fputc('\n', vd_tape_out);
   }
   return s;
+}
+
+/* ---------- opt-in: structs (linked inputs) ----------
+ * A pointer to a struct gets one struct or an array of them; a pointer field
+ * to a struct gets NULL, a new node, or (on some inputs) a node made before,
+ * so lists and trees come out, sometimes with sharing or cycles. Every choice
+ * is a tape value 'k', so banked inputs replay exactly. */
+static long vd_gen_choice(long n) {
+  if (n <= 1)
+    return 0;
+  if (vd_tape_mode && !vd_stub_mode) {
+    long v = atol(vd_tape_get('k'));
+    if (v < 0 || v >= n)
+      abort();
+    return v;
+  }
+  long v = (long)vd_below((uint64_t)n);
+  if (vd_tape_out && !vd_stub_mode)
+    fprintf(vd_tape_out, "k %ld\n", v);
+  return v;
+}
+
+#define VD_MAXNODES 256
+static int vd_nodes_left; /* nodes left for this input */
+static int vd_node_density; /* per mille chance that a pointer field gets a new node */
+static int vd_share; /* whether this input may reuse nodes (sharing, cycles) */
+
+static void vd_struct_begin(void) {
+  static const int dens[4] = {350, 600, 800, 950};
+  vd_nodes_left = 4 + 2 * vd_L;
+  vd_node_density = dens[vd_gen_choice(4)];
+  vd_share = vd_gen_choice(8) == 0;
+}
+
+static int vd_node_new(void) {
+  return vd_nodes_left > 0 && vd_gen_choice(1000) < vd_node_density;
+}
+
+/* Ordered fill: a struct's first numeric field (its "key") is rewritten so
+ * that the keys are sorted in the order a walk visits them (in-order for
+ * nodes with two or more child pointers, list order otherwise). Shapes come
+ * from the types; orderings such as a binary search tree's do not, so half
+ * of the inputs get them this way. */
+#define VD_ORDMAX (VD_MAXNODES * 8)
+static const void *vd_ord_vis[VD_ORDMAX];
+static int vd_ord_nvis;
+static void *vd_ord_key[VD_ORDMAX];
+static int vd_ord_n;
+
+static void vd_ord_reset(void) { vd_ord_nvis = vd_ord_n = 0; }
+static int vd_ord_seen(const void *p) {
+  for (int k = 0; k < vd_ord_nvis; k++)
+    if (vd_ord_vis[k] == p)
+      return 1;
+  if (vd_ord_nvis < VD_ORDMAX)
+    vd_ord_vis[vd_ord_nvis++] = p;
+  return 0;
+}
+static void vd_ord_push(void *key) {
+  if (vd_ord_n < VD_ORDMAX)
+    vd_ord_key[vd_ord_n++] = key;
+}
+static int vd_cmp_ll(const void *a, const void *b) {
+  long long x = *(const long long *)a, y = *(const long long *)b;
+  return (x > y) - (x < y);
+}
+static int vd_cmp_d(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
 }
 
 /* Called by the generated code once all arguments are built, before the
@@ -579,6 +659,73 @@ static void vd_ptr(const void *p, size_t esz, vd_elem_fn elem, int is_char) {
       elem(b + k * esz);
   }
   vd_emit(" }");
+}
+
+/* ---------- opt-in: modelled callees ----------
+ * A function the original only declares is replaced by a model in the
+ * harness: each call is recorded (" CALL name" and its arguments) and returns
+ * a value that depends only on the input, the callee and the arguments (an
+ * uninterpreted function), so the original and the candidate get the same
+ * answer to the same call. */
+static uint64_t vd_call_seed;
+
+/* Zero the stack the function under test is about to use. A compiled
+ * original that reads a local before setting it (real code does) then reads
+ * zero, as a candidate built with -ftrivial-auto-var-init=zero does, instead
+ * of whatever the harness left there. Opt-in (structs and callees). */
+static __attribute__((noinline)) void vd_scrub_stack(void) {
+  volatile char buf[1 << 16];
+  memset((char *)buf, 0, sizeof buf);
+  __asm__ volatile("" : : "r"(buf) : "memory");
+}
+
+static void vd_calls_begin(void) {
+  vd_call_seed = (uint64_t)vd_gen_choice(1L << 30) << 30 | (uint64_t)vd_gen_choice(1L << 30);
+}
+
+static uint64_t vd_hash(uint64_t h, const void *p, size_t n) {
+  const unsigned char *b = p;
+  for (size_t k = 0; k < n; k++)
+    h = (h ^ b[k]) * 0x100000001b3ULL;
+  return h;
+}
+
+/* A pointer argument of a call: which object it points into, not its
+ * contents (the callee may change them; the final snapshot shows that). */
+static uint64_t vd_ptr_id(uint64_t h, const void *p, int is_char) {
+  if (!p) {
+    vd_emit(" NULL");
+    return vd_hash(h, "N", 1);
+  }
+  const void *begin = __sanitizer_get_allocated_begin(p);
+  if (begin) {
+    size_t off = (size_t)((const char *)p - (const char *)begin);
+    for (int k = 0; k < vd_nobj; k++)
+      if (vd_objs[k] == begin) {
+        if (is_char) { /* a string argument: its text */
+          size_t n = strnlen((const char *)p, __sanitizer_get_allocated_size(begin) - off);
+          vd_emit_hex("S", (const unsigned char *)p, n);
+          return vd_hash(h, p, n);
+        }
+        vd_emit(" @A%d+%zu", k, off);
+        uint64_t id[2] = {(uint64_t)k, off};
+        return vd_hash(h, id, sizeof id);
+      }
+    if (is_char) {
+      size_t n = strnlen((const char *)p, __sanitizer_get_allocated_size(begin) - off);
+      vd_emit_hex("S", (const unsigned char *)p, n);
+      return vd_hash(h, p, n);
+    }
+    vd_emit(" P:heap+%zu", off);
+    return vd_hash(h, &off, sizeof off);
+  }
+  if (is_char) {
+    size_t n = strnlen((const char *)p, 4096);
+    vd_emit_hex("S", (const unsigned char *)p, n);
+    return vd_hash(h, p, n);
+  }
+  vd_emit(" P:nonheap");
+  return vd_hash(h, "S", 1);
 }
 
 /* ---------- running one input in a child process ---------- */

@@ -91,11 +91,17 @@ it:
 - **Types:**
   - Supported: integer, char, bool, float and double values, and pointers to
     them at any depth.
-  - Not yet supported: structs, unions, arrays in signatures, function
+  - Not supported by default: structs, unions, arrays in signatures, function
     pointers and `void *`.
+  - With `structs=True` (`--structs`): structs through pointers or by value,
+    including lists and trees, and `void *` buffers. With `callees=True`
+    (`--callees`): functions that call helpers or declared functions. On 5,000
+    real AnghaBench functions these raise the share that can be checked from
+    2.8% to 67%; see [docs/STRUCTS-CALLEES.md](docs/STRUCTS-CALLEES.md).
 - **Global variables** are not compared.
-- **The original is compiled from source.** Checking directly against a binary
-  is planned.
+- **The original is compiled from source by default.** An experimental binary
+  mode checks against an object file or executable (see
+  [docs/USAGE.md](docs/USAGE.md)).
 - **Coverage depends on the inputs.** Behaviour reached only by rare inputs can
   be missed.
   - Known weak spot: strings that must hold well-formed decimal numbers, such
