@@ -1,6 +1,12 @@
 # DecompilAI
 
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
 AI decompilation, checked for behaviour, not just tests.
+
+[Quick start](#quick-start) · [How it works](#how-it-works) ·
+[Good first issues](https://github.com/Shreyas652/DecompilAI/labels/good%20first%20issue) ·
+[Contributing](CONTRIBUTING.md)
 
 DecompilAI checks whether decompiled C code **behaves like the original
 function**, without any tests.
